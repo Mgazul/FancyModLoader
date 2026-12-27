@@ -11,11 +11,19 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.electronwill.nightconfig.core.Config;
+import java.nio.file.FileSystemNotFoundException;
+import java.nio.file.FileSystems;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
+import java.security.MessageDigest;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.zip.ZipFile;
 import net.neoforged.fml.ModLoader;
 import net.neoforged.fml.ModLoadingException;
 import net.neoforged.fml.ModWorkManager;
@@ -32,6 +40,22 @@ import org.junit.jupiter.params.provider.CsvSource;
 
 class FMLLoaderTest extends LauncherTest {
     private static final ContainedVersion JIJ_V1 = new ContainedVersion(VersionRange.createFromVersion("1.0"), new DefaultArtifactVersion("1.0"));
+    private static final String NESTED_JAR_ENTRY = "META-INF/jarjar/nested-1.0.jar";
+
+    private byte[] buildModWithNestedMod() throws Exception {
+        var outerJar = installation.buildModJar("outer.jar")
+                .withMod("outer", "1.0")
+                .withJarInJar(new ContainedJarIdentifier("modgroup", "nested"), child -> child.withMod("nested", "1.0"))
+                .build();
+        try (var zip = new ZipFile(outerJar.toFile())) {
+            return zip.getInputStream(zip.getEntry(NESTED_JAR_ENTRY)).readAllBytes();
+        }
+    }
+
+    private Path jijCachePath(byte[] nestedBytes) throws Exception {
+        var checksum = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(nestedBytes));
+        return installation.getGameDir().resolve(".cache/jij").resolve(checksum).resolve("nested-1.0.jar").toAbsolutePath().normalize();
+    }
 
     @Nested
     class WithoutMods {
@@ -223,6 +247,89 @@ class FMLLoaderTest extends LauncherTest {
         }
 
         @Test
+        void testJarInJarExtractsToDiskAndClosesUnusedJars() throws Exception {
+            installation.setupProductionClient();
+            installation.setupModInModsFolder("superseded_mod", "2.0");
+
+            var range1To2 = new ContainedVersion(VersionRange.createFromVersionSpec("[1.0,2.0)"), new DefaultArtifactVersion("1.0"));
+            var range1To2V15 = new ContainedVersion(VersionRange.createFromVersionSpec("[1.0,2.0)"), new DefaultArtifactVersion("1.5"));
+            var range1To3 = new ContainedVersion(VersionRange.createFromVersionSpec("[1.0,3.0)"), new DefaultArtifactVersion("1.0"));
+
+            installation.buildModJar("outer1.jar")
+                    .withMod("outer1", "1.0")
+                    .withJarInJar(new ContainedJarIdentifier("modgroup", "shared_dep"), range1To2, child -> child.withMod("shared_dep", "1.0"))
+                    .withJarInJar(new ContainedJarIdentifier("modgroup", "superseded_mod"), range1To3, child -> child.withMod("superseded_mod", "1.0"))
+                    .build();
+
+            installation.buildModJar("outer2.jar")
+                    .withMod("outer2", "1.0")
+                    .withJarInJar(new ContainedJarIdentifier("modgroup", "shared_dep"), range1To2V15, child -> child.withMod("shared_dep", "1.5"))
+                    .build();
+
+            List<JarContentsRecordingReader.RecordedJar> recorded = new ArrayList<>();
+            try (var ignored = JarContentsRecordingReader.recordTo(recorded)) {
+                var result = launchAndLoad("forgeclient");
+                assertThat(result.issues()).isEmpty();
+                assertEquals("1.5", result.loadedMods().get("shared_dep").versionString());
+                assertEquals("2.0", result.loadedMods().get("superseded_mod").versionString());
+
+                var primaryPath = result.loadedMods().get("shared_dep").getFile().getFilePath();
+                assertEquals("file", primaryPath.toUri().getScheme());
+                assertThat(primaryPath).startsWith(FMLPaths.JIJ_CACHEDIR.get());
+
+                var jijCandidates = recorded.stream()
+                        .filter(r -> r.attributes().parent() != null)
+                        .toList();
+                assertThat(jijCandidates).hasSize(3);
+                assertThat(jijCandidates).allSatisfy(r -> {
+                    assertEquals("file", r.primaryPath().toUri().getScheme());
+                    assertThat(r.primaryPath()).startsWith(FMLPaths.JIJ_CACHEDIR.get());
+                    assertNotNull(r.manifestUri());
+                });
+
+                // shared_dep-1.0 lost version selection and the nested superseded_mod-1.0 lost to the copy in mods/, so both must be closed
+                for (var candidate : jijCandidates) {
+                    if (candidate.primaryPath().getFileName().toString().equals("shared_dep-1.5.jar")) {
+                        assertNotNull(FileSystems.getFileSystem(candidate.manifestUri()));
+                    } else {
+                        assertThrows(FileSystemNotFoundException.class, () -> FileSystems.getFileSystem(candidate.manifestUri()));
+                    }
+                }
+            }
+        }
+
+        @Test
+        void testExistingJarInJarCacheEntryIsReused() throws Exception {
+            installation.setupProductionClient();
+            var nestedBytes = buildModWithNestedMod();
+            var cachedPath = jijCachePath(nestedBytes);
+            Files.createDirectories(cachedPath.getParent());
+            Files.write(cachedPath, nestedBytes);
+            var lastModified = FileTime.from(Instant.parse("2020-01-01T00:00:00Z"));
+            Files.setLastModifiedTime(cachedPath, lastModified);
+
+            var result = launchAndLoad("forgeclient");
+            assertThat(result.issues()).isEmpty();
+            assertThat(result.loadedMods()).containsKey("nested");
+            assertEquals(cachedPath, result.loadedMods().get("nested").getFile().getFilePath());
+            assertEquals(lastModified, Files.getLastModifiedTime(cachedPath));
+        }
+
+        @Test
+        void testTruncatedJarInJarCacheEntryIsReplaced() throws Exception {
+            installation.setupProductionClient();
+            var nestedBytes = buildModWithNestedMod();
+            var cachedPath = jijCachePath(nestedBytes);
+            Files.createDirectories(cachedPath.getParent());
+            Files.write(cachedPath, Arrays.copyOf(nestedBytes, nestedBytes.length / 2));
+
+            var result = launchAndLoad("forgeclient");
+            assertThat(result.issues()).isEmpty();
+            assertThat(result.loadedMods()).containsKey("nested");
+            assertThat(Files.readAllBytes(cachedPath)).isEqualTo(nestedBytes);
+        }
+
+        @Test
         void testUserdevWithModProject() throws Exception {
             var additionalClasspath = installation.setupUserdevProject();
 
@@ -333,6 +440,20 @@ class FMLLoaderTest extends LauncherTest {
         }
 
         @Test
+        void testJarInJarExtractionFailureIsReportedAsIssue() throws Exception {
+            installation.setupProductionClient();
+            var nestedBytes = buildModWithNestedMod();
+            // We put a regular file where the jar's checksum directory belongs so that creating the directory fails
+            var checksumDir = jijCachePath(nestedBytes).getParent();
+            Files.createDirectories(checksumDir.getParent());
+            Files.writeString(checksumDir, "not a directory");
+
+            var e = assertThrows(ModLoadingException.class, () -> launchAndLoad("forgeclient"));
+            assertThat(getTranslatedIssues(e.getIssues()))
+                    .anyMatch(issue -> issue.startsWith("ERROR: A technical error occurred during mod loading: Failed to extract META-INF/jarjar/nested-1.0.jar"));
+        }
+
+        @Test
         void testCorruptedServerInstallation() throws Exception {
             installation.setupProductionServer();
 
@@ -396,6 +517,53 @@ class FMLLoaderTest extends LauncherTest {
         }
 
         @Test
+        void testDependencyCycle() throws Exception {
+            installation.setupProductionClient();
+            installation.buildModJar("mod_one.jar")
+                    .withModsToml(builder -> {
+                        builder.unlicensedJavaMod();
+                        builder.addMod("mod_one", "1.0");
+                        builder.customize(config -> {
+                            var dependency = Config.inMemory();
+                            dependency.set("modId", "mod_two");
+                            dependency.set("versionRange", "[1.0,)");
+                            dependency.set("ordering", "BEFORE");
+                            config.set(List.of("dependencies", "mod_one"), List.of(dependency));
+                        });
+                    })
+                    .build();
+            installation.buildModJar("mod_two.jar")
+                    .withModsToml(builder -> {
+                        builder.unlicensedJavaMod();
+                        builder.addMod("mod_two", "1.0");
+                        builder.customize(config -> {
+                            var dependency = Config.inMemory();
+                            dependency.set("modId", "mod_three");
+                            dependency.set("versionRange", "[1.0,)");
+                            dependency.set("ordering", "BEFORE");
+                            config.set(List.of("dependencies", "mod_two"), List.of(dependency));
+                        });
+                    })
+                    .build();
+            installation.buildModJar("mod_three.jar")
+                    .withModsToml(builder -> {
+                        builder.unlicensedJavaMod();
+                        builder.addMod("mod_three", "1.0");
+                        builder.customize(config -> {
+                            var dependency = Config.inMemory();
+                            dependency.set("modId", "mod_one");
+                            dependency.set("versionRange", "[1.0,)");
+                            dependency.set("ordering", "BEFORE");
+                            config.set(List.of("dependencies", "mod_three"), List.of(dependency));
+                        });
+                    })
+                    .build();
+
+            var e = assertThrows(ModLoadingException.class, () -> launchAndLoad("forgeclient"));
+            assertThat(getTranslatedIssues(e.getIssues())).containsOnly("ERROR: Detected a mod dependency cycle: mod_one, mod_three, mod_two");
+        }
+
+        @Test
         void testDependencyOverride() throws Exception {
             installation.setupProductionClient();
             installation.writeConfig("[dependencyOverrides]", "targetmod = [\"-depmod\", \"-incompatiblemod\"]");
@@ -433,6 +601,96 @@ class FMLLoaderTest extends LauncherTest {
             assertThat(getTranslatedIssues(r.issues())).containsOnly(
                     "WARNING: Unknown dependency override target with id unknownmod",
                     "WARNING: Unknown mod depdoesntexist referenced in dependency overrides for mod testmod");
+        }
+
+        @Test
+        void testIncompatibleMod() throws Exception {
+            installation.setupProductionClient();
+
+            installation.writeModJar("test.jar", new IdentifiableContent("MODS_TOML", "META-INF/neoforge.mods.toml", """
+                    modLoader="javafml"
+                    loaderVersion="[3,)"
+                    license="CC0"
+                    [[mods]]
+                    modId="testproject"
+                    version="0.0.0"
+                    displayName="Test Project"
+                    description='''A test project.'''
+                    [[dependencies.testproject]]
+                    modId="badmod"
+                    type="incompatible"
+                    reason="badmod patches testproject internals and breaks compatibility"
+                    versionRange="[1,)"
+                    ordering="NONE"
+                    side="BOTH"
+                    """.getBytes()));
+            installation.buildModJar("badmod.jar").withMod("badmod", "1.0").build();
+
+            var e = assertThrows(ModLoadingException.class, () -> launchAndLoad("forgeclient"));
+            assertThat(getTranslatedIssues(e.getIssues())).containsOnly(
+                    "ERROR: Mod testproject is incompatible with badmod 1 or above"
+                            + "\nCurrently, badmod is 1.0"
+                            + "\nThe reason is: badmod patches testproject internals and breaks compatibility");
+        }
+
+        @Test
+        void testIncompatibleModWithoutReason() throws Exception {
+            installation.setupProductionClient();
+
+            installation.writeModJar("test.jar", new IdentifiableContent("MODS_TOML", "META-INF/neoforge.mods.toml", """
+                    modLoader="javafml"
+                    loaderVersion="[3,)"
+                    license="CC0"
+                    [[mods]]
+                    modId="testproject"
+                    version="0.0.0"
+                    displayName="Test Project"
+                    description='''A test project.'''
+                    [[dependencies.testproject]]
+                    modId="badmod"
+                    type="incompatible"
+                    versionRange="[1,)"
+                    ordering="NONE"
+                    side="BOTH"
+                    """.getBytes()));
+            installation.buildModJar("badmod.jar").withMod("badmod", "1.0").build();
+
+            var e = assertThrows(ModLoadingException.class, () -> launchAndLoad("forgeclient"));
+            assertThat(getTranslatedIssues(e.getIssues())).containsOnly(
+                    "ERROR: Mod testproject is incompatible with badmod 1 or above"
+                            + "\nCurrently, badmod is 1.0"
+                            + "\nThe reason is: No reason provided");
+        }
+
+        @Test
+        void testDiscouragedMod() throws Exception {
+            installation.setupProductionClient();
+
+            installation.writeModJar("test.jar", new IdentifiableContent("MODS_TOML", "META-INF/neoforge.mods.toml", """
+                    modLoader="javafml"
+                    loaderVersion="[3,)"
+                    license="CC0"
+                    [[mods]]
+                    modId="testproject"
+                    version="0.0.0"
+                    displayName="Test Project"
+                    description='''A test project.'''
+                    [[dependencies.testproject]]
+                    modId="badmod"
+                    type="discouraged"
+                    reason="badmod patches testproject internals and may cause issues"
+                    versionRange="[1,)"
+                    ordering="NONE"
+                    side="BOTH"
+                    """.getBytes()));
+            installation.buildModJar("badmod.jar").withMod("badmod", "1.0").build();
+
+            var result = launchAndLoad("forgeclient");
+            assertThat(getTranslatedIssues(result)).containsOnly(
+                    "WARNING: Mod testproject discourages the use of badmod 1 or above"
+                            + "\nCurrently, badmod is 1.0"
+                            + "\nThe reason is: badmod patches testproject internals and may cause issues",
+                    "WARNING: Proceed at your own risk");
         }
 
         @Test

@@ -32,7 +32,6 @@ import java.util.stream.Stream;
 import net.neoforged.fml.ModLoadingException;
 import net.neoforged.fml.ModLoadingIssue;
 import net.neoforged.fml.loading.moddiscovery.ModFile;
-import net.neoforged.fml.loading.moddiscovery.ModFileInfo;
 import net.neoforged.fml.loading.moddiscovery.ModInfo;
 import net.neoforged.fml.loading.toposort.CyclePresentException;
 import net.neoforged.fml.loading.toposort.TopologicalSort;
@@ -88,9 +87,7 @@ public class ModSorter {
 
         // If we have conflicts those are considered warnings
         if (!resolutionResult.discouraged.isEmpty()) {
-            list.getModLoadingIssues().add(ModLoadingIssue.warning(
-                    "found mod conflicts",
-                    resolutionResult.buildWarningMessages()));
+            list.getModLoadingIssues().addAll(resolutionResult.buildWarningMessages());
         }
         return list;
     }
@@ -229,7 +226,7 @@ public class ModSorter {
             return Stream.concat(discouraged.stream()
                     .map(mv -> ModLoadingIssue.warning("fml.modloadingissue.discouragedmod",
                             mv.getModId(), mv.getOwner().getModId(), mv.getVersionRange(),
-                            modVersions.get(mv.getModId()), mv.getReason().orElse("fml.modloadingissue.discouragedmod.noreason")).withAffectedMod(mv.getOwner())),
+                            modVersions.get(mv.getModId()), mv.getReason().orElse("fml.modloading.discouragedmod.noreason")).withAffectedMod(mv.getOwner())),
 
                     Stream.of(ModLoadingIssue.warning("fml.modloadingissue.discouragedmod.proceed")))
                     .toList();
@@ -244,7 +241,7 @@ public class ModSorter {
                     incompatibilities.stream()
                             .map(mv -> ModLoadingIssue.error("fml.modloadingissue.incompatiblemod",
                                     mv.getModId(), mv.getOwner().getModId(), mv.getVersionRange(),
-                                    modVersions.get(mv.getModId()), mv.getReason().orElse("fml.modloadingissue.incompatiblemod.noreason")).withAffectedMod(mv.getOwner())))
+                                    modVersions.get(mv.getModId()), mv.getReason().orElse("fml.modloading.incompatiblemod.noreason")).withAffectedMod(mv.getOwner())))
                     .toList();
         }
     }
