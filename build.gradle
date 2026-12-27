@@ -17,7 +17,7 @@ gradleutils.version {
     }
 }
 
-println "Version: ${project.version = gradleutils.version}"
+println "Version: ${project.version = '4.0.46'}"
 
 allprojects {
     apply plugin: 'java-library'
